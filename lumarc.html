@@ -7073,7 +7073,7 @@ async function orcPullNuvem() {
     var resp = await fetch(JSONBIN_BASE + '/b/' + cloudCfg.binId + '/latest', {
       headers: { 'X-Master-Key': cloudCfg.apiKey }
     });
-    if (!resp.ok) { r.motivo = 'nuvem respondeu ' + resp.status; return r; }
+    if (!resp.ok) { r.motivo = 'nuvem respondeu ' + resp.status + (resp.status === 429 || resp.status === 403 || resp.status === 402 ? ' — cota esgotada?' : ''); cloudQuotaAviso(resp.status); return r; }
     var data = await resp.json();
     if (data.record && !data.record._init) {
       // Traz só orçamentos e a sequência — não aplica o payload inteiro,
@@ -19042,7 +19042,7 @@ function fin2_limparFolhaAutoNaoPaga() {
   return rm;
 }
 
-const APP_BUILD_VERSION = '2026-11-16T20:00:00Z';
+const APP_BUILD_VERSION = '2026-12-03T12:30:00Z';
 
 async function verificarVersaoAtualizada() {
   try {
@@ -20188,7 +20188,28 @@ function triggerImportJSON() {
   if (el) el.click();
 }
 
+var _ultimaAtividade = Date.now();
+var _ultimoPollEm = 0;
+['mousemove','keydown','click','touchstart'].forEach(function(ev) {
+  document.addEventListener(ev, function() { _ultimaAtividade = Date.now(); }, { passive: true });
+});
+// Ao voltar para a aba depois de um tempo, sincroniza uma vez (sem esperar o ciclo).
+document.addEventListener('visibilitychange', function() {
+  if (document.visibilityState === 'visible' && (Date.now() - _ultimoPollEm) > 120000 && typeof cloudPollSilent === 'function') {
+    try { cloudPollSilent(); } catch (e) {}
+  }
+});
+var _quotaAvisoEm = 0;
+function cloudQuotaAviso(status) {
+  // 402/403/429 = limite/cota do JSONbin. Avisa no máximo 1x por hora.
+  if (status !== 402 && status !== 403 && status !== 429) return;
+  if (Date.now() - _quotaAvisoEm < 3600000) return;
+  _quotaAvisoEm = Date.now();
+  try { showToast('☁️ A nuvem recusou a requisição (cota do JSONbin esgotada?). O ERP continua funcionando, mas SEM sincronizar com os outros usuários.', 'warn'); } catch (e) {}
+}
+
 async function cloudPollSilent() {
+  _ultimoPollEm = Date.now();
   if (!cloudCfg.apiKey || !cloudCfg.binId) return;
   if (_syncPollActive) return;  // evita sobreposição
   _syncPollActive = true;
@@ -20196,8 +20217,7 @@ async function cloudPollSilent() {
     const resp = await fetch(`${JSONBIN_BASE}/b/${cloudCfg.binId}/latest`, {
       headers: { 'X-Master-Key': cloudCfg.apiKey },
     });
-    if (resp.status === 429) return; // limite momentâneo — tenta de novo no próximo ciclo de 30s
-    if (!resp.ok) return;
+    if (!resp.ok) { cloudQuotaAviso(resp.status); return; }
     const data = await resp.json();
     const record = data.record;
     if (!record || record._init) return;
@@ -20266,8 +20286,10 @@ function startSyncPolling() {
   stopSyncPolling();
   _syncPollTimer = setInterval(function() {
     // Only poll when tab is visible — saves JSONbin quota
-    if (document.visibilityState === 'visible') cloudPollSilent();
-  }, 30000);
+    // 3 min (era 30 s) e só se houve atividade nos últimos 10 min: economiza
+    // a cota de requisições do JSONbin (plano Pro = pacote fixo de requisições).
+    if (document.visibilityState === 'visible' && (Date.now() - _ultimaAtividade) < 600000) cloudPollSilent();
+  }, 180000);
   // Also poll immediately when tab becomes visible after being hidden
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'visible') {
@@ -20950,11 +20972,50 @@ async function doLogin() {
       } catch(e) {}
     }
 
+    // Hash da senha padrão 'lumarc123' gravado por uma versão antiga do ERP
+    // (só o 2º bloco do hash mudou). Aceita e migra para o formato atual.
+    const padraoLegado = (passInput === 'lumarc123') ? 'lh1_38c9dba4_26d8e2a7_9' : null;
     let user = users.find(u =>
       u.login === loginInput &&
-      (u.passHash === passHash || u.passHash === legacyHash || (sha256RealHash && u.passHash === sha256RealHash)) &&
+      (u.passHash === passHash || u.passHash === legacyHash || (padraoLegado && u.passHash === padraoLegado) || (sha256RealHash && u.passHash === sha256RealHash)) &&
       u.status !== 'inativo'
     );
+
+    // Computador com cadastro de usuários desatualizado (ex.: só os usuários
+    // padrão, enquanto as senhas reais foram trocadas em outro computador e
+    // estão na nuvem): se o login falhou, confere a senha digitada contra os
+    // usuários da NUVEM. Só aceita se a senha digitada confere com o hash
+    // de lá — nunca sobrescreve nada local sem essa prova.
+    const _cKey = (typeof cloudCfg !== 'undefined' && cloudCfg.apiKey) || (typeof JSONBIN_API_KEY !== 'undefined' ? JSONBIN_API_KEY : '');
+    const _cBin = (typeof cloudCfg !== 'undefined' && cloudCfg.binId) || (typeof JSONBIN_BIN_ID !== 'undefined' ? JSONBIN_BIN_ID : '');
+    if (!user && _cKey && _cBin) {
+      try {
+        btn.textContent = 'Conferindo na nuvem...';
+        const ctl = new AbortController();
+        const tmo = setTimeout(() => ctl.abort(), 8000);
+        const rr = await fetch(JSONBIN_BASE + '/b/' + _cBin + '/latest', { headers: { 'X-Master-Key': _cKey }, signal: ctl.signal });
+        clearTimeout(tmo);
+        if (rr.ok) {
+          const dd = await rr.json();
+          const cu = (dd.record && dd.record.usuarios) || [];
+          const hit = cu.find(u =>
+            u.login === loginInput &&
+            (u.passHash === passHash || u.passHash === legacyHash || (padraoLegado && u.passHash === padraoLegado) || (sha256RealHash && u.passHash === sha256RealHash)) &&
+            u.status !== 'inativo'
+          );
+          if (hit) {
+            const idx = users.findIndex(u => u.login === hit.login);
+            if (idx >= 0) users[idx] = hit; else users.push(hit);
+            // Traz também usuários novos que só existem na nuvem
+            cu.forEach(u => { if (!users.some(x => x.login === u.login)) users.push(u); });
+            localStorage.setItem('lumarc_users', JSON.stringify(users));
+            DB.usuarios = users;
+            user = hit;
+            console.log('[Auth] Usuário validado pela nuvem e cadastro atualizado:', hit.login);
+          }
+        }
+      } catch (e) { console.warn('[Auth] Conferência na nuvem falhou:', e && e.message); }
+    }
 
     // Se o hash armazenado é um SHA-256 real de 64 hex chars MAS crypto.subtle
     // não está disponível nesta sessão para recalculá-lo, não há como validar
@@ -21032,7 +21093,7 @@ async function ensureDefaultAdmin() {
       criadoEm: new Date().toLocaleDateString('pt-BR')
     };
     // Fabian Nery — operacional, senha padrão lumarc123
-    const fabianHash = 'lh1_38c9dba4_26d8e2a7_9';
+    const fabianHash = await sha256('lumarc123');
     const fabianUser = {
       login:'fabian.nery', nome:'Fabian Nery', perfil:'operacional',
       passHash: fabianHash, status:'ativo', perms:PERFIL_PERMS ? PERFIL_PERMS.operacional : {},
